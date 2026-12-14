@@ -10,7 +10,7 @@ Three issues were found while making long-context parking reliable:
 2. **Sealed KV (`seal2`) has no asynchronous disk-parking path.** A per-turn synchronous park made `SEPPIA_PARK_SYNC=1` add 6-9 s per turn, which is unacceptable. We implemented a dirty-checkpoint snapshot plus a single background disk writer, waiting only under allocation pressure.
 3. **MoE host reserve is allocated even when all 256 experts are already resident in VRAM.** Disabling it (`--moe-host-mb off`) saved 17.9 GiB anonymous memory with no 1M regression, but added about 7 s to the first cold 128K request.
 
-This report also includes the tuning matrix, seal2 vs seal3 results, PLE measurements, MTP/DFlash2 findings, and an implementation/benchmark artifact link. The full sanitized report and patch series are at **https://github.com/linlunson/seppia-qwen4-tuning** (mirrored to a private Forgejo instance).
+This report also includes the tuning matrix, seal2 vs seal3 results, PLE measurements, MTP/DFlash2 findings, and an implementation/benchmark artifact link. The full sanitized report and patch series are at **https://github.com/linlunson/seppia-qwen4-tuning**.
 
 ## Environment
 
