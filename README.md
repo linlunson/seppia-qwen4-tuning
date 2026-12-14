@@ -8,6 +8,7 @@ Sanitized technical report and local patch series from tuning two production
 - **Patch series:** [`patches/`](patches/) — based on Seppia `main` at `15e2794` (#146)
 - **Example launch config:** [`configs/launch-seal2.example.sh`](configs/launch-seal2.example.sh)
 - **Benchmark summary:** [`benchmarks/summary.csv`](benchmarks/summary.csv)
+- **Upstream issue draft:** [`ISSUE.md`](ISSUE.md)
 
 ## Key results
 
