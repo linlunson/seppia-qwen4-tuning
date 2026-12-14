@@ -1,0 +1,66 @@
+From 2618c24d05a839f2a53eb60d7839e650e7d7530b Mon Sep 17 00:00:00 2001
+From: root <root@hermes.local>
+Date: Sun, 13 Dec 2026 20:22:19 +0800
+Subject: [PATCH] feat(qwen4): allow SEPPIA_PLE_IO ram/mmap/direct override
+
+---
+ src/models/qwen4/load.cpp | 24 ++++++++++++++++++++++--
+ 1 file changed, 22 insertions(+), 2 deletions(-)
+
+diff --git a/src/models/qwen4/load.cpp b/src/models/qwen4/load.cpp
+index 5ddf705..d27985c 100644
+--- a/src/models/qwen4/load.cpp
++++ b/src/models/qwen4/load.cpp
+@@ -23,7 +23,9 @@
+ 
+ #include <algorithm>
+ #include <array>
++#include <cctype>
+ #include <cstdio>
++#include <cstdlib>
+ #include <cstring>
+ #include <limits>
+ #include <optional>
+@@ -2575,11 +2577,25 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
+             log::warn("qwen4: PLE n-gram table not found in checkpoint; "
+                       "running with PLE disabled (pass --ple-path to load external table)");
+         } else {
++            std::string ple_io;
++            if (const char* env = std::getenv("SEPPIA_PLE_IO"); env != nullptr) {
++                ple_io = env;
++                for (char& c : ple_io) {
++                    c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
++                }
++            }
++            const bool force_ple_mmap = ple_io == "mmap";
++            const bool force_ple_direct = ple_io == "direct";
++            const bool force_ple_disk = force_ple_mmap || force_ple_direct;
++            if (!ple_io.empty() && !force_ple_disk && ple_io != "ram" && ple_io != "auto") {
++                log::warn("qwen4: unknown SEPPIA_PLE_IO='" + ple_io +
++                          "' (expected auto|ram|mmap|direct); using auto");
++            }
+             const bool can_uva = w->ple_table.is_single_shard() &&
+                                  w->ple_table.storage() == weights::Storage::iq4_nl &&
+                                  (w->ple_table.params().head_dim % 32) == 0;
+             bool uva_ok = false;
+-            if (can_uva) {
++            if (can_uva && !force_ple_disk) {
+                 const std::size_t ple_bytes = w->ple_table.single_shard_bytes();
+                 const std::size_t headroom_bytes = os::host_pin_headroom_bytes();
+                 std::string pin_err;
+@@ -2647,7 +2663,11 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
+             }
+             if (!uva_ok) {
+                 const std::size_t ple_bytes = w->ple_table.total_bytes();
+-                if (select_ple_host_io_mode(ple_bytes) == PleIoMode::direct) {
++                const PleIoMode ple_mode =
++                    force_ple_direct ? PleIoMode::direct
++                    : force_ple_mmap ? PleIoMode::mmap
++                                     : select_ple_host_io_mode(ple_bytes);
++                if (ple_mode == PleIoMode::direct) {
+                     const bool unbuffered = w->ple_table.enable_direct_io();
+                     perf::state().note(
+                         "ple_direct_io",
+-- 
+2.47.3
+

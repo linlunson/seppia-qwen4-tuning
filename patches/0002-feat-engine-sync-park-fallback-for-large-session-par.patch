@@ -1,0 +1,51 @@
+From 90486837c45c6e244d6450081bd47b2d10622a20 Mon Sep 17 00:00:00 2001
+From: Hermes <hermes@local>
+Date: Sun, 13 Dec 2026 08:16:53 +0800
+Subject: [PATCH] feat(engine): sync park fallback for large-session parking
+
+---
+ src/engine/live.cpp | 7 ++++++-
+ 1 file changed, 6 insertions(+), 1 deletion(-)
+
+diff --git a/src/engine/live.cpp b/src/engine/live.cpp
+index 79ecd5a..685ea7e 100644
+--- a/src/engine/live.cpp
++++ b/src/engine/live.cpp
+@@ -20,6 +20,7 @@
+ #include <chrono>
+ #include <cstddef>
+ #include <cstdint>
++#include <cstdlib>
+ #include <filesystem>
+ #include <memory>
+ #include <mutex>
+@@ -345,6 +346,7 @@ class LiveEngine final : public Engine {
+ 
+             bool saw_first = false;
+             auto decode_t0 = t_req;
++            const bool sync_park = std::getenv("SEPPIA_PARK_SYNC") != nullptr;
+             std::vector<int32_t> generated;
+             generated.reserve(static_cast<std::size_t>(budget));
+             auto emit_cb = [&](std::span<const int32_t> chunk) -> bool {
+@@ -358,7 +360,7 @@ class LiveEngine final : public Engine {
+                 }
+                 generated.insert(generated.end(), chunk.begin(), chunk.end());
+                 const bool keep_going = on_tokens ? on_tokens(chunk) : true;
+-                if (is_first && keep_going && budget > 1) {
++                if (is_first && keep_going && budget > 1 && !sync_park) {
+                     session_->park_checkpoint_async();
+                 }
+                 return keep_going;
+@@ -391,6 +393,9 @@ class LiveEngine final : public Engine {
+                 drafter_ == nullptr || use_spec || materialized == 0;
+             session_->note_decoded(std::span<const int32_t>(generated.data(), materialized),
+                                    drafter_synced);
++            if (sync_park) {
++                session_->park_checkpoint();
++            }
+             finalize_request_metrics(stats);
+             return stats;
+         } catch (...) {
+-- 
+2.47.3
+

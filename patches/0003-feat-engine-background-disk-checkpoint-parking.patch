@@ -1,0 +1,265 @@
+From 7551b64ae847be0cbec3a73bdf5f1da852bd8de1 Mon Sep 17 00:00:00 2001
+From: Hermes <hermes@local>
+Date: Sun, 13 Dec 2026 16:58:49 +0800
+Subject: [PATCH] feat(engine): background disk checkpoint parking
+
+---
+ include/seppia/tier.h  |  4 +++
+ src/engine/live.cpp    | 65 ++++++++++++++++++++++++++++++++++++++++++
+ src/engine/session.cpp | 35 +++++++++++++++++++++++
+ src/engine/session.h   |  7 +++++
+ src/tier/host_ram.cpp  |  7 +++++
+ src/tier/make.cpp      |  5 ++++
+ 6 files changed, 123 insertions(+)
+
+diff --git a/include/seppia/tier.h b/include/seppia/tier.h
+index ee31d06..cba4828 100644
+--- a/include/seppia/tier.h
++++ b/include/seppia/tier.h
+@@ -97,6 +97,10 @@ class Store {
+ 
+     virtual std::optional<uint64_t> park_bytes(Entry entry, std::span<const std::byte> blob,
+                                                uint64_t protected_id = 0) = 0;
++    virtual std::optional<uint64_t> park_disk_bytes(Entry entry, std::span<const std::byte> blob,
++                                                    uint64_t protected_id = 0) {
++        return park_bytes(std::move(entry), blob, protected_id);
++    }
+     virtual bool restore_bytes(uint64_t id, std::span<std::byte> out_blob) = 0;
+ 
+     virtual void remove(uint64_t id) = 0;
+diff --git a/src/engine/live.cpp b/src/engine/live.cpp
+index 685ea7e..c781e17 100644
+--- a/src/engine/live.cpp
++++ b/src/engine/live.cpp
+@@ -18,9 +18,11 @@
+ #include <algorithm>
+ #include <array>
+ #include <chrono>
++#include <condition_variable>
+ #include <cstddef>
+ #include <cstdint>
+ #include <cstdlib>
++#include <deque>
+ #include <filesystem>
+ #include <memory>
+ #include <mutex>
+@@ -28,6 +30,7 @@
+ #include <stdexcept>
+ #include <string>
+ #include <string_view>
++#include <thread>
+ #include <utility>
+ #include <vector>
+ 
+@@ -221,6 +224,7 @@ class LiveEngine final : public Engine {
+         store_ = tier::make(resolved.options.tier, fp, full_snapshot_bytes);
+         session_ = std::make_unique<Session>(*runtime_, drafter_.get(), store_.get(),
+                                              resolved.options.tier.min_park_tokens);
++        start_park_worker();
+ 
+         std::size_t free_bytes = 0;
+         std::size_t total_bytes = 0;
+@@ -258,6 +262,7 @@ class LiveEngine final : public Engine {
+     }
+ 
+     ~LiveEngine() noexcept override {
++        stop_park_worker();
+         (void)cudaSetDevice(device_index_);
+         if (runtime_) cuda::drain_teardown(runtime_->stream());
+     }
+@@ -395,6 +400,10 @@ class LiveEngine final : public Engine {
+                                    drafter_synced);
+             if (sync_park) {
+                 session_->park_checkpoint();
++            } else if (auto snap = session_->snapshot_checkpoint()) {
++                if (enqueue_park(std::move(snap->entry), std::move(snap->blob))) {
++                    session_->mark_checkpoint_parked();
++                }
+             }
+             finalize_request_metrics(stats);
+             return stats;
+@@ -468,6 +477,56 @@ class LiveEngine final : public Engine {
+         cached_stats_.last_request = stats;
+     }
+ 
++    struct ParkJob {
++        tier::Entry entry;
++        std::vector<std::byte> blob;
++    };
++
++    bool enqueue_park(tier::Entry entry, std::vector<std::byte> blob) {
++        std::unique_lock<std::mutex> lock(park_mu_);
++        park_cv_.wait(lock, [&] { return park_stop_ || park_jobs_.size() < 2; });
++        if (park_stop_) return false;
++        park_jobs_.push_back(ParkJob{std::move(entry), std::move(blob)});
++        park_cv_.notify_all();
++        return true;
++    }
++
++    void park_loop() {
++        for (;;) {
++            ParkJob job;
++            {
++                std::unique_lock<std::mutex> lock(park_mu_);
++                park_cv_.wait(lock, [&] { return park_stop_ || !park_jobs_.empty(); });
++                if (park_jobs_.empty() && park_stop_) break;
++                job = std::move(park_jobs_.front());
++                park_jobs_.pop_front();
++                park_cv_.notify_all();
++            }
++            if (store_ != nullptr) {
++                const auto id = store_->park_disk_bytes(std::move(job.entry), job.blob);
++                if (!id.has_value()) {
++                    perf::state().note("tier_background_park_failed",
++                                       "background disk parking failed");
++                }
++            }
++        }
++    }
++
++    void start_park_worker() {
++        if (!park_thread_.joinable()) {
++            park_thread_ = std::thread([this] { park_loop(); });
++        }
++    }
++
++    void stop_park_worker() {
++        {
++            std::lock_guard<std::mutex> lock(park_mu_);
++            park_stop_ = true;
++        }
++        park_cv_.notify_all();
++        if (park_thread_.joinable()) park_thread_.join();
++    }
++
+     int device_index_ = 0;
+     std::string model_id_;
+     kv::Format kv_format_ = kv::Format::int8;
+@@ -477,6 +536,12 @@ class LiveEngine final : public Engine {
+     std::unique_ptr<tier::Store> store_;
+     std::unique_ptr<Session> session_;
+ 
++    std::mutex park_mu_;
++    std::condition_variable park_cv_;
++    std::deque<ParkJob> park_jobs_;
++    std::thread park_thread_;
++    bool park_stop_ = false;
++
+     mutable std::mutex stats_mu_;
+     LiveStats cached_stats_{};
+ };
+diff --git a/src/engine/session.cpp b/src/engine/session.cpp
+index 781cca7..1192102 100644
+--- a/src/engine/session.cpp
++++ b/src/engine/session.cpp
+@@ -2,6 +2,7 @@
+ 
+ #include "models/inkling2/inkling2.h"
+ #include "models/qwen4/qwen4.h"
++#include "tier/internal.h"
+ 
+ #include <mutex>
+ 
+@@ -179,6 +180,40 @@ void Session::park_checkpoint_async() {
+     }
+ }
+ 
++std::optional<Session::ParkSnapshot> Session::snapshot_checkpoint() {
++    if (store_ == nullptr || !has_checkpoint_) return std::nullopt;
++    const int n = static_cast<int>(checkpoint_ids_.size());
++    if (n < min_park_tokens_) return std::nullopt;
++
++    runtime_.sync_draft_checkpoint();
++    tier::Entry entry;
++    entry.tokens = checkpoint_ids_;
++    entry.scope = scope_;
++    entry.warmed_prefix = false;
++    entry.runtime_metadata = runtime_.checkpoint_metadata();
++    if (drafter_ != nullptr) {
++        const std::span<const int32_t> ctx = drafter_->context_tokens();
++        entry.drafter_context.assign(ctx.begin(), ctx.end());
++    }
++
++    std::vector<ConstDeviceSpan> src = runtime_.park_read_spans(n);
++    if (drafter_ != nullptr) {
++        const std::vector<ConstDeviceSpan> draft_spans = drafter_->checkpoint_read_spans();
++        src.insert(src.end(), draft_spans.begin(), draft_spans.end());
++    }
++    std::size_t total_bytes = 0;
++    for (const ConstDeviceSpan& sp : src) total_bytes += sp.packed_bytes();
++
++    ParkSnapshot snap;
++    snap.entry = std::move(entry);
++    snap.blob.resize(total_bytes);
++    if (total_bytes > 0) {
++        tier::copy_spans_d2h(snap.blob.data(), src, runtime_.stream());
++        cuda::sync_download(runtime_.stream());
++    }
++    return snap;
++}
++
+ void Session::reset_all() {
+     wait_pending_park();
+     runtime_.reset_state();
+diff --git a/src/engine/session.h b/src/engine/session.h
+index 22d48f8..eb0e124 100644
+--- a/src/engine/session.h
++++ b/src/engine/session.h
+@@ -33,6 +33,11 @@ class Session {
+         bool cancelled = false;
+     };
+ 
++    struct ParkSnapshot {
++        tier::Entry entry;
++        std::vector<std::byte> blob;
++    };
++
+     Session(models::ModelRuntime& runtime, draft::Drafter* drafter, tier::Store* store,
+             int min_park_tokens) noexcept;
+     ~Session() noexcept;
+@@ -42,6 +47,8 @@ class Session {
+     void forget_state() noexcept;
+     bool park_checkpoint(bool warmed_prefix = false, uint64_t protected_id = 0);
+     void park_checkpoint_async();
++    std::optional<ParkSnapshot> snapshot_checkpoint();
++    void mark_checkpoint_parked() noexcept { checkpoint_parked_ = true; }
+ 
+     int used_ctx_tokens() const noexcept { return static_cast<int>(tokens_in_state_.size()); }
+ 
+diff --git a/src/tier/host_ram.cpp b/src/tier/host_ram.cpp
+index f185d3b..df0e95a 100644
+--- a/src/tier/host_ram.cpp
++++ b/src/tier/host_ram.cpp
+@@ -184,6 +184,13 @@ class HostRam final : public Store {
+         return alloc->id;
+     }
+ 
++    std::optional<uint64_t> park_disk_bytes(Entry entry, std::span<const std::byte> blob,
++                                            uint64_t protected_id = 0) override {
++        std::lock_guard lock(mu_);
++        if (!spill_tier_) return std::nullopt;
++        return spill_tier_->park_bytes(std::move(entry), blob, protected_id);
++    }
++
+     bool restore_bytes(uint64_t id, std::span<std::byte> out_blob) override {
+         std::lock_guard lock(mu_);
+         if (is_spill_id(id)) {
+diff --git a/src/tier/make.cpp b/src/tier/make.cpp
+index 2b66f56..beceeeb 100644
+--- a/src/tier/make.cpp
++++ b/src/tier/make.cpp
+@@ -171,6 +171,11 @@ class CudaDisk final : public Store {
+         return inner_->park_bytes(std::move(entry), blob, protected_id);
+     }
+ 
++    std::optional<uint64_t> park_disk_bytes(Entry entry, std::span<const std::byte> blob,
++                                            uint64_t protected_id = 0) override {
++        return inner_->park_bytes(std::move(entry), blob, protected_id);
++    }
++
+     bool restore_bytes(uint64_t id, std::span<std::byte> out_blob) override {
+         return inner_->restore_bytes(id, out_blob);
+     }
+-- 
+2.47.3
+

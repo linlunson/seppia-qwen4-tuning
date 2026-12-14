@@ -1,0 +1,27 @@
+node,config,context,ttft_s,prefill_tps,decode_tps,note
+A,seal2 main-15e2794,2K warm,0.245,8327,295.1,
+A,seal2 main-15e2794,32K,4.563,6827,194.0,
+A,seal2 main-15e2794,128K,16.745,7566,232.6,
+A,seal2 main-15e2794,512K,79.746,6410,200.3,
+A,seal2 main-15e2794,1M,187.979,5320,257.1,
+A,seal2 v0.6.4,2K warm,0.228,267,,smoke
+A,seal2 v0.6.4,32K,4.586,6795,,
+A,seal2 v0.6.4,128K,25.566,4956,,
+A,seal2 v0.6.4,512K,81.526,6270,,
+A,seal3 main-15e2794,128K,17.443,7264,226.5,
+A,seal3 main-15e2794,512K,81.946,6237,279.8,
+A,seal3 main-15e2794,1M,191.466,5223,181.1,rejected production
+A,seal2 main-15e2794,50x1M soak avg,188.386,,,50/50 ok; peak 95.52GiB/96GiB
+A,seal2 new-MTP,1M,186.296,,,shard1 7cfc30e5
+A,seal2 moe-host-off,128K cold,23.524,,,
+A,seal2 moe-host-off,1M,186.986,,,anon 21.8GiB vs 39.7GiB
+A,seal2 ple-mmap,1M,188.610,,,anon 27.7GiB
+A,seal2 ple-direct-SATA,1M,716.712,,,not production
+B,Strata-0.2.29 NVFP4,128K,49.260,2370,,
+B,Strata-0.2.29 NVFP4,1M,999.400,1001,83.1,
+B,seal2 GPU1-x4,128K,29.037,3984,,
+B,seal2 GPU1-x4,1M,445.303,2246,69.9,
+B,seal2 GPU0-x16,128K,28.360,4077,,
+B,seal2 GPU0-x16,1M,369.163,2710,84.7,
+B,seal2 abliterated GPU0,128K,28.246,,,
+B,seal2 abliterated GPU0,1M,366.879,,,

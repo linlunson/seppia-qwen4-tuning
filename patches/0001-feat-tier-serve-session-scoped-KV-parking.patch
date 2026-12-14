@@ -1,0 +1,527 @@
+From 9c9d0c7857a54602e5fda602198b75ea5bff7c18 Mon Sep 17 00:00:00 2001
+From: Hermes <hermes@local>
+Date: Sat, 12 Dec 2026 22:22:22 +0800
+Subject: [PATCH] feat(tier,serve): session-scoped KV parking
+
+---
+ include/seppia/engine.h  |  1 +
+ include/seppia/tier.h    |  4 ++-
+ src/engine/scheduler.cpp |  5 ++--
+ src/engine/scheduler.h   |  4 ++-
+ src/engine/session.cpp   | 12 +++++++-
+ src/engine/session.h     |  1 +
+ src/serve/chat.cpp       | 39 +++++++++++++++++++++++-
+ src/serve/openai.h       |  1 +
+ src/tier/disk.cpp        | 65 ++++++++++++++++++++++++++++++----------
+ src/tier/host_ram.cpp    |  6 ++--
+ src/tier/make.cpp        |  4 +--
+ src/tier/prefix.h        |  4 ++-
+ src/tier/slab.cpp        | 25 +++++++++++-----
+ src/tier/slab.h          |  5 ++--
+ 14 files changed, 139 insertions(+), 37 deletions(-)
+
+diff --git a/include/seppia/engine.h b/include/seppia/engine.h
+index 97c3ce1..88c8653 100644
+--- a/include/seppia/engine.h
++++ b/include/seppia/engine.h
+@@ -80,6 +80,7 @@ struct Prompt {
+     std::span<const int32_t> ids;
+     std::span<const PromptImage> images;
+     int checkpoint_split = 0;
++    uint64_t scope = 0;
+ };
+ 
+ enum class ReuseMode : uint8_t {
+diff --git a/include/seppia/tier.h b/include/seppia/tier.h
+index 96de546..ee31d06 100644
+--- a/include/seppia/tier.h
++++ b/include/seppia/tier.h
+@@ -45,6 +45,7 @@ struct Entry {
+     std::vector<int32_t> tokens;
+     std::vector<int32_t> drafter_context;
+     std::vector<int32_t> runtime_metadata;
++    uint64_t scope = 0;
+     bool warmed_prefix = false;
+ };
+ 
+@@ -86,7 +87,8 @@ class Store {
+ 
+     virtual Kind kind() const noexcept = 0;
+     virtual std::optional<PrefixMatch> find_prefix(std::span<const int32_t> prompt,
+-                                                   int min_tokens) const = 0;
++                                                   int min_tokens,
++                                                   uint64_t scope = 0) const = 0;
+     virtual std::shared_ptr<const Meta> meta(uint64_t id) const = 0;
+ 
+     virtual std::optional<uint64_t> park(Entry entry, std::span<const ConstDeviceSpan> src,
+diff --git a/src/engine/scheduler.cpp b/src/engine/scheduler.cpp
+index 0cb7770..ee5c688 100644
+--- a/src/engine/scheduler.cpp
++++ b/src/engine/scheduler.cpp
+@@ -27,11 +27,12 @@ std::string random_hex32() {
+ }  // namespace
+ 
+ Job::Job(std::vector<int32_t>&& prompt_ids_in, int max_new_tokens_in, Sampling sampling_in,
+-         std::vector<PromptImage>&& images_in, int checkpoint_split_in)
++         std::vector<PromptImage>&& images_in, int checkpoint_split_in, uint64_t scope_in)
+     : id("chatcmpl-" + random_hex32()),
+       prompt_ids(std::move(prompt_ids_in)),
+       images(std::move(images_in)),
+       checkpoint_split(checkpoint_split_in),
++      scope(scope_in),
+       max_new_tokens(max_new_tokens_in),
+       sampling(sampling_in),
+       submitted_at(Clock::now()) {}
+@@ -224,7 +225,7 @@ void Scheduler::run_job(Job& job) {
+     };
+ 
+     try {
+-        const Prompt prompt{job.prompt_ids, job.images, job.checkpoint_split};
++        const Prompt prompt{job.prompt_ids, job.images, job.checkpoint_split, job.scope};
+         const auto on_prefill = [&](int reused) {
+             job.record_reused_tokens(reused);
+             char done[96];
+diff --git a/src/engine/scheduler.h b/src/engine/scheduler.h
+index 08ef36a..cd20855 100644
+--- a/src/engine/scheduler.h
++++ b/src/engine/scheduler.h
+@@ -30,7 +30,8 @@ struct JobBatch {
+ class Job {
+   public:
+     Job(std::vector<int32_t>&& prompt_ids, int max_new_tokens, Sampling sampling,
+-        std::vector<PromptImage>&& images = {}, int checkpoint_split = 0);
++        std::vector<PromptImage>&& images = {}, int checkpoint_split = 0,
++        uint64_t scope = 0);
+ 
+     Job(const Job&) = delete;
+     Job& operator=(const Job&) = delete;
+@@ -39,6 +40,7 @@ class Job {
+     const std::vector<int32_t> prompt_ids;
+     const std::vector<PromptImage> images;
+     const int checkpoint_split;
++    const uint64_t scope;
+     const int max_new_tokens;
+     const Sampling sampling;
+     const Clock::time_point submitted_at;
+diff --git a/src/engine/session.cpp b/src/engine/session.cpp
+index b75318f..781cca7 100644
+--- a/src/engine/session.cpp
++++ b/src/engine/session.cpp
+@@ -113,6 +113,7 @@ bool Session::park_checkpoint(bool warmed_prefix, uint64_t protected_id) {
+     runtime_.sync_draft_checkpoint();
+     tier::Entry entry;
+     entry.tokens = checkpoint_ids_;
++    entry.scope = scope_;
+     entry.warmed_prefix = warmed_prefix;
+     entry.runtime_metadata = runtime_.checkpoint_metadata();
+     if (drafter_ != nullptr) {
+@@ -158,6 +159,7 @@ void Session::park_checkpoint_async() {
+ 
+     tier::Entry entry;
+     entry.tokens = checkpoint_ids_;
++    entry.scope = scope_;
+     entry.warmed_prefix = false;
+     entry.runtime_metadata = runtime_.checkpoint_metadata();
+     if (drafter_ != nullptr) {
+@@ -193,6 +195,14 @@ Session::PrefillOutcome Session::prepare_and_prefill(const Prompt& prompt, Cance
+     SEPPIA_CHECK(!ids.empty(), "Session::prepare_and_prefill: prompt is empty");
+     const std::size_t n = ids.size();
+ 
++    if (scope_ != prompt.scope) {
++        if (!tokens_in_state_.empty() || has_checkpoint_) {
++            park_checkpoint();
++            reset_all();
++        }
++        scope_ = prompt.scope;
++    }
++
+     const bool can_extend =
+         !tokens_in_state_.empty() && (drafter_ == nullptr || drafter_in_step_) &&
+         tokens_in_state_.size() < n &&
+@@ -209,7 +219,7 @@ Session::PrefillOutcome Session::prepare_and_prefill(const Prompt& prompt, Cance
+     std::optional<tier::PrefixMatch> parked_match;
+     if (store_ != nullptr) {
+         const int min_tokens = std::max(min_park_tokens_, static_cast<int>(live_matched) + 1);
+-        parked_match = store_->find_prefix(ids, min_tokens);
++        parked_match = store_->find_prefix(ids, min_tokens, scope_);
+     }
+ 
+     int start = 0;
+diff --git a/src/engine/session.h b/src/engine/session.h
+index 9499ec9..22d48f8 100644
+--- a/src/engine/session.h
++++ b/src/engine/session.h
+@@ -53,6 +53,7 @@ class Session {
+     draft::Drafter* drafter_ = nullptr;
+     tier::Store* store_ = nullptr;
+     int min_park_tokens_ = 256;
++    uint64_t scope_ = 0;
+ 
+     std::vector<int32_t> tokens_in_state_;
+     std::vector<int32_t> checkpoint_ids_;
+diff --git a/src/serve/chat.cpp b/src/serve/chat.cpp
+index 9e023bb..7dcfde9 100644
+--- a/src/serve/chat.cpp
++++ b/src/serve/chat.cpp
+@@ -232,6 +232,42 @@ Json ChatService::live_stats_json() const {
+     return stats_json(live, scheduler_.stats());
+ }
+ 
++namespace {
++
++uint64_t hash_scope_key(const std::string& value) {
++    uint64_t h = 1469598103934665603ull;
++    for (const unsigned char c : value) {
++        h ^= static_cast<uint64_t>(c);
++        h *= 1099511628211ull;
++    }
++    return h == 0 ? 1 : h;
++}
++
++uint64_t session_scope_from_request(const httplib::Request& req, const Json& body) {
++    if (req.has_header("X-Seppia-Session")) {
++        const std::string value = req.get_header_value("X-Seppia-Session");
++        if (!value.empty()) return hash_scope_key(value);
++    }
++    if (body.contains("prompt_cache_key") && body["prompt_cache_key"].is_string()) {
++        const std::string value = body["prompt_cache_key"].get<std::string>();
++        if (!value.empty()) return hash_scope_key(value);
++    }
++    if (body.contains("user") && body["user"].is_string()) {
++        const std::string value = body["user"].get<std::string>();
++        if (!value.empty()) return hash_scope_key(value);
++    }
++    if (body.contains("metadata") && body["metadata"].is_object()) {
++        const Json& meta = body["metadata"];
++        if (meta.contains("user_id") && meta["user_id"].is_string()) {
++            const std::string value = meta["user_id"].get<std::string>();
++            if (!value.empty()) return hash_scope_key(value);
++        }
++    }
++    return 0;
++}
++
++}  // namespace
++
+ void ChatService::handle_completions(const httplib::Request& req, httplib::Response& res) {
+     handle_protocol(req, res, ApiProtocol::chat_completions);
+ }
+@@ -281,6 +317,7 @@ void ChatService::handle_protocol(const httplib::Request& req, httplib::Response
+         const ParseOptions opts{.structured_outputs = structured_outputs_, .check_room = true};
+         parsed = parse_request(chat_body, fmt_, max_model_len_, sampling_defaults_, image_options_,
+                                opts);
++        parsed.scope = session_scope_from_request(req, body);
+         std::shared_ptr<TokenConstraint> inner_constraint;
+         if (parsed.response_format.is_constrained()) {
+             inner_constraint =
+@@ -332,7 +369,7 @@ void ChatService::complete(const httplib::Request& req, httplib::Response& res,
+ 
+     auto job = std::make_shared<Job>(std::move(request.prompt_ids), request.max_new_tokens,
+                                      request.sampling, std::move(request.images),
+-                                     request.checkpoint_split);
++                                     request.checkpoint_split, request.scope);
+     if (!scheduler_.submit(job)) {
+         res.set_header("Retry-After", "1");
+         send_protocol_error(res, protocol, 503, "server busy: request queue is full");
+diff --git a/src/serve/openai.h b/src/serve/openai.h
+index 3f9e9fd..17f5787 100644
+--- a/src/serve/openai.h
++++ b/src/serve/openai.h
+@@ -40,6 +40,7 @@ struct ChatRequest {
+     std::vector<int32_t> prefill_ids;
+     std::vector<PromptImage> images;
+     int checkpoint_split = 0;
++    uint64_t scope = 0;
+     int max_new_tokens = 0;
+     Sampling sampling{};
+     std::vector<std::string> stop;
+diff --git a/src/tier/disk.cpp b/src/tier/disk.cpp
+index 2de578f..da8101b 100644
+--- a/src/tier/disk.cpp
++++ b/src/tier/disk.cpp
+@@ -95,6 +95,25 @@ uint64_t hash_tokens(std::span<const int32_t> tokens) noexcept {
+     return math::hash_combine(h, static_cast<uint64_t>(tokens.size()));
+ }
+ 
++uint64_t scope_from_filename(std::string_view name) noexcept {
++    const auto marker = name.find("_s");
++    if (marker == std::string_view::npos) return 0;
++    const auto begin = marker + 2;
++    const auto end = name.find('_', begin);
++    if (end == std::string_view::npos || end == begin) return 0;
++    uint64_t value = 0;
++    for (auto i = begin; i < end; ++i) {
++        const char c = name[i];
++        uint64_t digit = 0;
++        if (c >= '0' && c <= '9') digit = static_cast<uint64_t>(c - '0');
++        else if (c >= 'a' && c <= 'f') digit = static_cast<uint64_t>(c - 'a' + 10);
++        else if (c >= 'A' && c <= 'F') digit = static_cast<uint64_t>(c - 'A' + 10);
++        else return 0;
++        value = (value << 4) | digit;
++    }
++    return value;
++}
++
+ bool write_atomic(const std::filesystem::path& file_path, const FileHeader& hdr,
+                   const Entry& entry, std::span<const std::byte> blob) {
+     const std::filesystem::path tmp_path = os::unique_temp_path(file_path);
+@@ -168,9 +187,9 @@ class DiskStore final : public Store {
+     Kind kind() const noexcept override { return Kind::disk; }
+ 
+     std::optional<PrefixMatch> find_prefix(std::span<const int32_t> prompt,
+-                                           int min_tokens) const override {
++                                           int min_tokens, uint64_t scope = 0) const override {
+         std::lock_guard lock(mu_);
+-        return find_longest_prefix(slots_, prompt, min_tokens, Location::disk, true);
++        return find_longest_prefix(slots_, prompt, min_tokens, Location::disk, true, scope);
+     }
+ 
+     std::shared_ptr<const Meta> meta(uint64_t id) const override {
+@@ -196,21 +215,24 @@ class DiskStore final : public Store {
+         if (blob.size() > budget_bytes_) return std::nullopt;
+         const std::size_t remaining_bytes = budget_bytes_ - blob.size();
+ 
+-        const std::filesystem::path target = entry_path(entry.tokens, entry.warmed_prefix);
++        const std::filesystem::path target =
++            entry_path(entry.scope, entry.tokens, entry.warmed_prefix);
+         std::size_t pinned_bytes = 0;
+         for (const Slot& slot : slots_) {
+             const bool is_prot = (protected_id != 0 && slot.id == protected_id);
+             const bool is_warm = !entry.warmed_prefix && slot.is_restorable &&
+                                  slot.meta->entry.warmed_prefix;
+             if (is_prot) {
+-                if (slot.meta->entry.tokens == entry.tokens &&
++                if (slot.meta->entry.scope == entry.scope &&
++                    slot.meta->entry.tokens == entry.tokens &&
+                     (!entry.warmed_prefix || slot.meta->entry.warmed_prefix)) {
+                     return slot.id;
+                 }
+                 if (slot.file_path == target) return std::nullopt;
+                 pinned_bytes += slot.meta->payload_bytes;
+             } else if (is_warm) {
+-                if (slot.meta->entry.tokens == entry.tokens) return slot.id;
++                if (slot.meta->entry.scope == entry.scope &&
++                    slot.meta->entry.tokens == entry.tokens) return slot.id;
+                 pinned_bytes += slot.meta->payload_bytes;
+             }
+         }
+@@ -316,10 +338,13 @@ class DiskStore final : public Store {
+         Entry entry;
+     };
+ 
+-    std::filesystem::path entry_path(std::span<const int32_t> tokens, bool warmed_prefix) const {
++    std::filesystem::path entry_path(uint64_t scope, std::span<const int32_t> tokens,
++                                     bool warmed_prefix) const {
+         const char* suffix = warmed_prefix ? k_warm_prefix_suffix : ".kv";
+-        return dir_ / (os::hex_u64(fingerprint_.model_hash) + "_" +
+-                       os::hex_u64(hash_tokens(tokens)) + suffix);
++        std::string name = os::hex_u64(fingerprint_.model_hash) + "_";
++        if (scope != 0) name += "s" + os::hex_u64(scope) + "_";
++        name += os::hex_u64(hash_tokens(tokens)) + suffix;
++        return dir_ / name;
+     }
+ 
+     std::optional<std::size_t> prepare_admission_locked(const Entry& entry,
+@@ -336,12 +361,13 @@ class DiskStore final : public Store {
+                 continue;
+             }
+             const Entry& stored = slot.meta->entry;
+-            const bool superseded = !stored.warmed_prefix &&
++            const bool superseded = !stored.warmed_prefix && stored.scope == entry.scope &&
+                                     is_superseded_by(stored.tokens, entry.tokens);
+             if (superseded && !erase_at_locked(idx)) return std::nullopt;
+         }
+         while (used_bytes_ - replaced_bytes > remaining_bytes) {
+-            if (!evict_lru_locked(entry.warmed_prefix, target, protected_id)) return std::nullopt;
++            if (!evict_lru_locked(entry.warmed_prefix, target, protected_id, entry.scope))
++                return std::nullopt;
+         }
+         return replaced_bytes;
+     }
+@@ -362,20 +388,26 @@ class DiskStore final : public Store {
+ 
+     bool evict_lru_locked(bool allow_warmed_prefix,
+                           const std::filesystem::path& protected_path = {},
+-                          uint64_t protected_id = 0) {
++                          uint64_t protected_id = 0, uint64_t scope = 0) {
+         const auto priority = [](const Slot& slot) {
+             return std::pair{slot.is_restorable && slot.meta->entry.warmed_prefix,
+                              slot.last_used_tick};
+         };
+-        std::size_t best = slots_.size();
++        std::size_t best_scope = slots_.size();
++        std::size_t best_any = slots_.size();
+         for (std::size_t i = 0; i < slots_.size(); ++i) {
+             const Slot& slot = slots_[i];
+             if (slot.id == protected_id || slot.file_path == protected_path ||
+                 (!allow_warmed_prefix && priority(slot).first)) continue;
+-            if (best == slots_.size() || priority(slot) < priority(slots_[best])) {
+-                best = i;
++            if (best_any == slots_.size() || priority(slot) < priority(slots_[best_any])) {
++                best_any = i;
++            }
++            if (slot.meta->entry.scope == scope &&
++                (best_scope == slots_.size() || priority(slot) < priority(slots_[best_scope]))) {
++                best_scope = i;
+             }
+         }
++        const std::size_t best = best_scope != slots_.size() ? best_scope : best_any;
+         if (best == slots_.size() || !erase_at_locked(best)) return false;
+         perf::state().note("tier_disk_lru_evict", "disk KV parking evicted LRU conversation");
+         return true;
+@@ -410,6 +442,7 @@ class DiskStore final : public Store {
+         }
+ 
+         Entry entry{};
++        entry.scope = scope_from_filename(os::path_utf8(p.filename()));
+         entry.warmed_prefix = os::path_utf8(p.filename()).ends_with(k_warm_prefix_suffix);
+         entry.tokens.resize(static_cast<std::size_t>(hdr->token_count));
+         if (tok_bytes > 0) {
+@@ -446,7 +479,9 @@ class DiskStore final : public Store {
+         std::unordered_map<std::string, const LoadedEntry*> warmed;
+         for (const LoadedEntry& item : found) {
+             if (!item.entry.warmed_prefix) continue;
+-            warmed.emplace(os::path_utf8(entry_path(item.entry.tokens, false).filename()), &item);
++            warmed.emplace(os::path_utf8(entry_path(item.entry.scope, item.entry.tokens,
++                                                    false).filename()),
++                           &item);
+         }
+         for (LoadedEntry& item : found) {
+             if (item.entry.warmed_prefix) continue;
+diff --git a/src/tier/host_ram.cpp b/src/tier/host_ram.cpp
+index dfdb7ab..f185d3b 100644
+--- a/src/tier/host_ram.cpp
++++ b/src/tier/host_ram.cpp
+@@ -51,11 +51,11 @@ class HostRam final : public Store {
+     }
+ 
+     std::optional<PrefixMatch> find_prefix(std::span<const int32_t> prompt,
+-                                           int min_tokens) const override {
++                                           int min_tokens, uint64_t scope = 0) const override {
+         std::lock_guard lock(mu_);
+-        std::optional<PrefixMatch> best = slab_.find_prefix(prompt, min_tokens);
++        std::optional<PrefixMatch> best = slab_.find_prefix(prompt, min_tokens, scope);
+         if (spill_tier_) {
+-            if (auto disk = spill_tier_->find_prefix(prompt, min_tokens)) {
++            if (auto disk = spill_tier_->find_prefix(prompt, min_tokens, scope)) {
+                 disk->id = wrap_spill_id(disk->id);
+                 if (!best || disk->matched_tokens > best->matched_tokens) {
+                     best = disk;
+diff --git a/src/tier/make.cpp b/src/tier/make.cpp
+index 0224d2b..2b66f56 100644
+--- a/src/tier/make.cpp
++++ b/src/tier/make.cpp
+@@ -107,8 +107,8 @@ class CudaDisk final : public Store {
+     Kind kind() const noexcept override { return inner_->kind(); }
+ 
+     std::optional<PrefixMatch> find_prefix(std::span<const int32_t> prompt,
+-                                           int min_tokens) const override {
+-        return inner_->find_prefix(prompt, min_tokens);
++                                           int min_tokens, uint64_t scope = 0) const override {
++        return inner_->find_prefix(prompt, min_tokens, scope);
+     }
+ 
+     std::shared_ptr<const Meta> meta(uint64_t id) const override { return inner_->meta(id); }
+diff --git a/src/tier/prefix.h b/src/tier/prefix.h
+index a8d8c98..91ec5b6 100644
+--- a/src/tier/prefix.h
++++ b/src/tier/prefix.h
+@@ -21,13 +21,15 @@ template <class SlotT>
+ std::optional<PrefixMatch> find_longest_prefix(const std::vector<SlotT>& slots,
+                                                std::span<const int32_t> prompt,
+                                                int min_tokens, Location loc,
+-                                               bool allow_equal = false) noexcept {
++                                               bool allow_equal = false,
++                                               uint64_t scope = 0) noexcept {
+     const std::size_t min_len = min_tokens > 0 ? static_cast<std::size_t>(min_tokens) : 0;
+     const SlotT* best = nullptr;
+     for (const SlotT& s : slots) {
+         if constexpr (requires { s.is_restorable; }) {
+             if (!s.is_restorable) continue;
+         }
++        if (s.meta->entry.scope != scope) continue;
+         const auto& toks = s.meta->entry.tokens;
+         if (toks.size() < min_len ||
+             (allow_equal ? toks.size() > prompt.size() : toks.size() >= prompt.size())) {
+diff --git a/src/tier/slab.cpp b/src/tier/slab.cpp
+index ac19577..becd271 100644
+--- a/src/tier/slab.cpp
++++ b/src/tier/slab.cpp
+@@ -74,7 +74,8 @@ std::optional<SlabAllocation> Slab::alloc(Entry& entry, std::size_t payload_byte
+     for (std::size_t i = slots_.size(); i > 0; --i) {
+         const std::size_t idx = i - 1;
+         if (slots_[idx].id == protected_id) continue;
+-        if (is_superseded_by(slots_[idx].meta->entry.tokens, entry.tokens)) {
++        if (slots_[idx].meta->entry.scope == entry.scope &&
++            is_superseded_by(slots_[idx].meta->entry.tokens, entry.tokens)) {
+             SlabEvicted ev = erase_at(idx, true);
+             if (evicted_out) evicted_out->push_back(std::move(ev));
+         }
+@@ -82,7 +83,7 @@ std::optional<SlabAllocation> Slab::alloc(Entry& entry, std::size_t payload_byte
+ 
+     std::optional<std::size_t> gap = find_gap(need_bytes);
+     while (!gap) {
+-        auto ev = evict_lru(protected_id);
++        auto ev = evict_lru(protected_id, entry.scope);
+         if (!ev) return std::nullopt;
+         if (evicted_out) evicted_out->push_back(std::move(*ev));
+         gap = find_gap(need_bytes);
+@@ -107,14 +108,22 @@ std::optional<SlabEvicted> Slab::free(uint64_t id) {
+     return std::nullopt;
+ }
+ 
+-std::optional<SlabEvicted> Slab::evict_lru(uint64_t protected_id) {
+-    std::size_t best = slots_.size();
++std::optional<SlabEvicted> Slab::evict_lru(uint64_t protected_id, uint64_t scope) {
++    std::size_t best_scope = slots_.size();
++    std::size_t best_any = slots_.size();
+     for (std::size_t i = 0; i < slots_.size(); ++i) {
+         if (slots_[i].id == protected_id) continue;
+-        if (best == slots_.size() || slots_[i].last_used_tick < slots_[best].last_used_tick) {
+-            best = i;
++        if (best_any == slots_.size() ||
++            slots_[i].last_used_tick < slots_[best_any].last_used_tick) {
++            best_any = i;
++        }
++        if (slots_[i].meta && slots_[i].meta->entry.scope == scope &&
++            (best_scope == slots_.size() ||
++             slots_[i].last_used_tick < slots_[best_scope].last_used_tick)) {
++            best_scope = i;
+         }
+     }
++    const std::size_t best = best_scope != slots_.size() ? best_scope : best_any;
+     if (best == slots_.size()) return std::nullopt;
+     return erase_at(best, false);
+ }
+@@ -138,8 +147,8 @@ std::vector<SlabEvicted> Slab::clear() {
+ }
+ 
+ std::optional<PrefixMatch> Slab::find_prefix(std::span<const int32_t> prompt,
+-                                             int min_tokens) const {
+-    return find_longest_prefix(slots_, prompt, min_tokens, Location::host_ram, true);
++                                             int min_tokens, uint64_t scope) const {
++    return find_longest_prefix(slots_, prompt, min_tokens, Location::host_ram, true, scope);
+ }
+ 
+ std::optional<SlabAllocation> Slab::lookup(uint64_t id) const {
+diff --git a/src/tier/slab.h b/src/tier/slab.h
+index dced2c6..2c3f30a 100644
+--- a/src/tier/slab.h
++++ b/src/tier/slab.h
+@@ -41,10 +41,11 @@ class Slab {
+         return alloc(entry, payload_bytes, evicted_out, protected_id);
+     }
+     std::optional<SlabEvicted> free(uint64_t id);
+-    std::optional<SlabEvicted> evict_lru(uint64_t protected_id = 0);
++    std::optional<SlabEvicted> evict_lru(uint64_t protected_id = 0, uint64_t scope = 0);
+     std::vector<SlabEvicted> clear();
+ 
+-    std::optional<PrefixMatch> find_prefix(std::span<const int32_t> prompt, int min_tokens) const;
++    std::optional<PrefixMatch> find_prefix(std::span<const int32_t> prompt, int min_tokens,
++                                           uint64_t scope = 0) const;
+     std::optional<SlabAllocation> lookup(uint64_t id) const;
+     std::shared_ptr<const Meta> meta(uint64_t id) const;
+     void touch(uint64_t id);
+-- 
+2.47.3
+
