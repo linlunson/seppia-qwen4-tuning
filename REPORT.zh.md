@@ -33,7 +33,7 @@
 
 1. **Session scope**（`9c9d0c7`）：`Entry.scope`、`find_prefix(...,scope)`、磁盘 scope 路径、`Prompt/Job/ChatRequest.scope`；`X-Seppia-Session` FNV-1a 64-bit（offset `1469598103934665603`，prime `1099511628211`，0→1）。3×1M 同前缀 alpha/beta/gamma：重启后各命中自己的 1M，盘 14G，无覆盖/无跨 scope。
 2. **后台磁盘停车**（`7551b64`）：seal2 `supports_async_park()==false`，原 async 1M 不落盘；临时 `SEPPIA_PARK_SYNC=1` 每轮 +6–9s 被否。改为每轮 snapshot 到 host + 单 worker 队列 `park_disk_bytes()`，只在分配压力等待；不阻塞生成。
-3. **PLE IO**（`2618c24`）：`SEPPIA_PLE_IO=auto|ram|mmap|direct`；ram 生产；mmap 1M 188.610s（+1.1%）省约 12G anon；direct SATA 128K 84.157s / 1M 716.712s（3.84–5×），NVMe 后再测。
+3. **PLE IO**（本地 `2618c24`；上游 main 12-14 已有 `--ple-io`/`--ple-cache`，见 #180/#181，另有 #182）：本地 env patch 不必上游；需用新版复测官方参数。ram 生产；mmap 1M 188.610s（+1.1%）省约 12G anon；direct SATA 128K 84.157s / 1M 716.712s（3.84–5×），NVMe 后再测。
 4. **MoE host off A/B**：1M 186.986s 不变，anon 省 17.9G（39.7→21.8G），但首次 128K 冷请求 +7s（23.524 vs 16.7s）；未上生产，待定。
 5. **MTP 更新**：Qwen 官方 12-07 更新 MTP head，SC117 shard1 `ba74a00b…`→`7cfc30e5…`；Seppia native MTP 硬上限 32768，1M 仍用 DFlash2。
 6. **Node B 对齐**：Strata 0.2.29→Seppia sm89；根盘清理、无外挂、24G→64G；GPU1 x4 445.3s vs GPU0 x16 369.2s（-17.1%），固定 GPU0；128K 28.36s、1M 369.0s；官方目录保留回滚；SC117 abliterated 1M 366.879s。

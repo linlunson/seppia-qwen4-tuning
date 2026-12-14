@@ -23,7 +23,7 @@ Production conclusion for both nodes:
 
 ## 2. Runtime baseline and build
 
-Seppia v0.6.4 was compared with a build from `main` after PR #146. The main build includes fixes that are not all present in v0.6.4, most importantly the turn-boundary parking work from #118 and the performance changes from #146. `--version` still reports `v0.6.4`; the tested binaries must therefore be identified by their commit and SHA-256.
+Seppia v0.6.4 was compared with a build from `main` at `15e2794` (after PR #146). The main build includes fixes that are not all present in v0.6.4, most importantly the turn-boundary parking work from #118 and the performance changes from #146. Upstream main had already moved on to `80587d0` by 2026-12-14 (notably #180 PLE cache/O_DIRECT work and #182 DFlash2 codebook placement); the measurements below are from the `15e2794`-based branch unless stated otherwise. `--version` still reports `v0.6.4`; tested binaries must therefore be identified by commit and SHA-256.
 
 | Item | Value |
 |---|---|
@@ -151,7 +151,7 @@ All 256 experts were resident in VRAM, yet Seppia kept a 16.70 GiB pinned host c
 
 ### 5.3 PLE I/O modes
 
-Seppia's PLE path normally pins PLE weights in host memory and uses UVA zero-copy GPU gather (`io=ram`). A local environment switch, `SEPPIA_PLE_IO=auto|ram|mmap|direct`, was added in commit `2618c24`:
+Seppia's PLE path normally pins PLE weights in host memory and uses UVA zero-copy GPU gather (`io=ram`). On the `15e2794` base used for these measurements, a local environment switch, `SEPPIA_PLE_IO=auto|ram|mmap|direct`, was added in commit `2618c24`. Upstream main now has the official `--ple-io` flag and `--ple-cache` from #180/#181 (and #182 for DFlash2 codebooks); those newer features were not in the measured build and must be retested before choosing a production mode:
 
 - `ram`: production; UVA pinned PLE.
 - `mmap`: force mmap-backed PLE instead of UVA pin.
@@ -194,9 +194,9 @@ The local branch is based on upstream `15e2794` and contains 16 changed files (+
 
 1. **Session-scoped KV entries (commit `9c9d0c7`)** — Add an optional scope/session key to parked and cached KV entries (`X-Seppia-Session` or equivalent request field), include it in prefix lookup and disk paths, and make the default behavior explicit. Without this, equal token prefixes from different sessions can share or overwrite parked entries. Include the FNV-1a 64-bit key, zero-to-one mapping, and the three-scope test in the upstream test suite. This is both a correctness and multi-tenant isolation issue.
 2. **Background disk parking for sealed KV (commit `7551b64`)** — `seal2` reports `supports_async_park() == false`; the original async path did not complete a 1M disk park. Add a dirty-checkpoint snapshot queue and a single background writer, wait only on allocation pressure, and expose metrics for queue depth, bytes parked, and wait time. Avoid a synchronous per-turn write: the measured sync fallback added 6-9 s per turn and was rejected.
-3. **Make PLE I/O policy configurable (commit `2618c24`)** — Promote `SEPPIA_PLE_IO=auto|ram|mmap|direct` to a documented flag/environment setting. `mmap` kept 1M TTFT within about 1.1% while saving about 12 GiB anonymous memory; `direct` should be documented as NVMe-only and must not be used on SATA (3.84-5.0x slowdown). Expose effective PLE mode in `/health` or startup logs.
+3. **PLE I/O policy (local commit `2618c24`; upstream now has `--ple-io`/`--ple-cache`, #180/#181)** — No need to upstream the local env-only patch. Re-test the official `--ple-io ram|mmap|direct` and `--ple-cache` modes on current main. In our measurements `mmap` kept 1M TTFT within about 1.1% while saving about 12 GiB anonymous memory; `direct` must be documented as NVMe-only and must not be used on SATA (3.84-5.0x slowdown). Keep the effective PLE mode visible in startup logs/health.
 4. **MoE host reserve policy** — All 256 experts fit in VRAM, but an unconditional 16.7 GiB pinned host reserve remains. Add an automatic policy or clear flag to disable the reserve when all experts are resident. On Node A this saved 17.9 GiB but cost about 7 s on the first cold 128K request; document that trade-off and report reserve usage in `/metrics`.
-5. **MTP/DFlash2 guardrails** — Warn or fail clearly when `--drafter mtp` is requested above the 32K cap. Document DFlash2 as the required long-context path, and consider a future MTP implementation without the 32K cap. Add the 32K limit to `--help` and startup diagnostics.
+5. **MTP/DFlash2 guardrails (cf. #102/#110/#91)** — The 32K cap still exists; warn or fail clearly when `--drafter mtp` is requested above it, keep DFlash2 documented as the long-context path, and add the limit to `--help` and startup diagnostics. A future MTP or DMTP path without the 32K cap would be a separate feature request.
 6. **Build metadata** — `--version` reports `v0.6.4` even for a main/#146 build. Embed the git commit and dirty state in `--version`, `/health`, and logs; this is necessary for reproducible support and issue reports.
 7. **Seal2 parking behavior** — Either implement async parking for sealed KV or make `supports_async_park()` and the fallback behavior visible in metrics/logs. The current silent gap is easy to misdiagnose as a disk-budget issue.
 8. **Tuning defaults** — The measured matrix did not find gains from changing prefill chunk, `--vram-budget`, `kv-grow`, `--min-confidence`, or dense quantization. Keep the defaults documented above; publish the matrix so users do not spend time on the same dead ends.
