@@ -46,10 +46,6 @@
 - MoE 100% VRAM 时自动/可选关闭 host pinned reserve；文档写清 cold 128K 代价（17.9G 换来 +7s）。
 - MTP 超 32K 明确 warn/fail；文档写好 DFlash2 长上下文；`--version` 嵌入 git commit/dirty。
 
-## Hermes 模型表
-
-- 丢失的 `节点 B 的 Hermes 条目` 节点与其下 `L_Qwen-35B` 已从备份恢复（2026-12-14），base_url 指向 B，生产验证返回 `节点 B-OK`。
-- `节点 A 的 Hermes 条目` 的 `L_Qwen-35B` 指向 A，验证返回 `节点 A-OK`；两者 extra_body 均为模型卡 thinking 采样 + `reasoning_effort=xhigh`。
 
 ## 公开/知识库
 
